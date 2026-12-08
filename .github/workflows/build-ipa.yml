@@ -1,0 +1,71 @@
+name: Build Reloc IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build unsigned IPA
+        run: |
+          set -e
+
+          # 如果仓库使用 XcodeGen 且没有现成工程文件，自动生成
+          if [ -f "project.yml" ] && [ -z "$(find . -maxdepth 2 -name '*.xcodeproj')" ]; then
+            brew install xcodegen
+            xcodegen generate
+          fi
+
+          # 自动查找 .xcworkspace 或 .xcodeproj
+          WORKSPACE=$(find . -maxdepth 2 -name "*.xcworkspace" -not -path "*.xcodeproj/*" | head -n 1)
+          PROJECT=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+
+          if [ -n "$WORKSPACE" ]; then
+            BUILD_FLAG=(-workspace "$WORKSPACE")
+            LIST_JSON=$(xcodebuild -list -json -workspace "$WORKSPACE")
+          elif [ -n "$PROJECT" ]; then
+            BUILD_FLAG=(-project "$PROJECT")
+            LIST_JSON=$(xcodebuild -list -json -project "$PROJECT")
+          else
+            echo "未找到 Xcode 工程文件"
+            exit 1
+          fi
+
+          # 自动提取 Scheme 名称（优先匹配 Reloc）
+          SCHEME=$(python3 -c '
+          import json, sys
+          data = json.loads(sys.argv[1])
+          container = data.get("workspace") or data.get("project") or {}
+          schemes = container.get("schemes", [])
+          preferred = [s for s in schemes if "reloc" in s.lower()]
+          print(preferred[0] if preferred else (schemes[0] if schemes else ""))
+          ' "$LIST_JSON")
+
+          echo "使用 Scheme: $SCHEME"
+
+          # 编译未签名的 Release 包
+          xcodebuild build \
+            "${BUILD_FLAG[@]}" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          # 打包为 .ipa
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r Reloc.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-IPA
+          path: Reloc.ipa
